@@ -293,6 +293,26 @@ public:
   void execute_async(const std::vector<int> &global_range_2d);
 
   /**
+   * @brief Executes the kernel over a 2D range cut in work-groups of a given
+   * size, as needed by a kernel declared with reqd_work_group_size (whose
+   * work-groups share local memory). The range is rounded up to a multiple of
+   * the work-group size: the kernel must ignore the work-items outside.
+   * @param global_range_2d The 2D dimensions of work-items (width, height).
+   * @param local_range_2d The 2D dimensions of a work-group.
+   */
+  void execute(const std::vector<int> &global_range_2d,
+               const std::vector<int> &local_range_2d);
+
+  /**
+   * @brief Same as execute(global_range_2d, local_range_2d), but returns once
+   * the kernel is enqueued. Call finish() before reading results back.
+   * @param global_range_2d The 2D dimensions of work-items (width, height).
+   * @param local_range_2d The 2D dimensions of a work-group.
+   */
+  void execute_async(const std::vector<int> &global_range_2d,
+                     const std::vector<int> &local_range_2d);
+
+  /**
    * @brief Blocks until every command enqueued on this Run's queue completed.
    */
   void finish();
@@ -336,6 +356,16 @@ public:
    * @param id The unique string ID of the image.
    */
   void write_imagef(const std::string &id);
+
+  /**
+   * @brief Copies the content of the 2D device image src_id into the 2D
+   * device image dst_id (same size) on the device, without going through the
+   * host: same content as read_imagef(src_id) then write_imagef(dst_id) when
+   * both share the host vector, for a fraction of the time.
+   * @param src_id The unique string ID of the source image.
+   * @param dst_id The unique string ID of the destination image.
+   */
+  void copy_imagef(const std::string &src_id, const std::string &dst_id);
 
 private:
   std::string kernel_name;
