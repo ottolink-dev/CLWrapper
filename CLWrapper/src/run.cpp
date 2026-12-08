@@ -6,6 +6,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <stdexcept>
 
 #include <omp.h>
 
@@ -32,9 +33,9 @@ namespace
 // over threads, about 0.3-0.5 ms. Large transfers therefore go through a
 // pinned buffer, mapped once and reused.
 //
-// The buffer serves one transfer at a time: a transfer which finds it in use
-// (the tile workers call the GPU at the same time) goes directly from / to
-// the vector, as before.
+// Transfers of 1 MB and more use it. The buffer serves one transfer at a time:
+// a transfer which finds it in use (the tile workers call the GPU at the same
+// time) goes directly from / to the vector, as before.
 
 // transfers below this size go directly from / to the vector
 constexpr size_t pinned_min_bytes = size_t(1) << 20;
@@ -56,22 +57,21 @@ public:
     bool expected = false;
     if (!this->busy.compare_exchange_strong(expected, true)) return nullptr;
 
+    // the buffer belongs to one context: a program rebuild or a device switch
+    // creates a new one, the buffer is then made again in the new context
+    const cl::Context context = queue.getInfo<CL_QUEUE_CONTEXT>();
+    if (this->ptr && this->map_queue.getInfo<CL_QUEUE_CONTEXT>()() != context())
+      this->drop();
+
     if (bytes > this->size)
     {
-      if (this->ptr)
-      {
-        queue.enqueueUnmapMemObject(this->buffer, this->ptr);
-        queue.finish();
-        this->buffer = cl::Buffer();
-        this->ptr = nullptr;
-        this->size = 0;
-      }
+      this->drop();
 
       // rounded up to a whole MB
       const size_t new_size = (bytes + (size_t(1) << 20) - 1) &
                               ~((size_t(1) << 20) - 1);
       cl_int     err = CL_SUCCESS;
-      cl::Buffer b(KernelManager::context(),
+      cl::Buffer b(context,
                    CL_MEM_ALLOC_HOST_PTR | CL_MEM_READ_WRITE,
                    new_size,
                    nullptr,
@@ -93,6 +93,7 @@ public:
       }
 
       this->buffer = b;
+      this->map_queue = queue;
       this->ptr = p;
       this->size = new_size;
     }
@@ -106,8 +107,23 @@ public:
   }
 
 private:
+  // unmaps on the queue it was mapped with, which keeps its context alive
+  void drop()
+  {
+    if (this->ptr)
+    {
+      this->map_queue.enqueueUnmapMemObject(this->buffer, this->ptr);
+      this->map_queue.finish();
+    }
+    this->buffer = cl::Buffer();
+    this->map_queue = cl::CommandQueue();
+    this->ptr = nullptr;
+    this->size = 0;
+  }
+
   std::atomic<bool> busy{false};
   cl::Buffer        buffer;
+  cl::CommandQueue  map_queue;
   void             *ptr = nullptr;
   size_t            size = 0;
 };
@@ -209,6 +225,21 @@ cl_int download_buffer(cl::CommandQueue &queue,
   if (err == CL_SUCCESS) copy_bytes(host, pinned, size);
   PinnedBuffer::get().release();
   return err;
+}
+
+// global range rounded up to a multiple of the work-group size
+cl::NDRange checked_global_range(const std::vector<int> &global_range_2d,
+                                 const std::vector<int> &local_range_2d)
+{
+  if (global_range_2d.size() < 2 || local_range_2d.size() < 2 ||
+      local_range_2d[0] <= 0 || local_range_2d[1] <= 0)
+    throw std::invalid_argument(
+        "execute: 2D global and local ranges expected, local sizes > 0");
+
+  const int lx = local_range_2d[0];
+  const int ly = local_range_2d[1];
+  return cl::NDRange(((global_range_2d[0] + lx - 1) / lx) * lx,
+                     ((global_range_2d[1] + ly - 1) / ly) * ly);
 }
 
 } // namespace
@@ -413,15 +444,14 @@ void Run::execute(const std::vector<int> &global_range_2d,
 
   this->queue.flush();
 
-  const int lx = local_range_2d[0];
-  const int ly = local_range_2d[1];
-  const int gsize_x = ((global_range_2d[0] + lx - 1) / lx) * lx;
-  const int gsize_y = ((global_range_2d[1] + ly - 1) / ly) * ly;
+  const cl::NDRange global = checked_global_range(global_range_2d,
+                                                  local_range_2d);
 
-  this->err = this->queue.enqueueNDRangeKernel(this->cl_kernel,
-                                               cl::NullRange,
-                                               cl::NDRange(gsize_x, gsize_y),
-                                               cl::NDRange(lx, ly));
+  this->err = this->queue.enqueueNDRangeKernel(
+      this->cl_kernel,
+      cl::NullRange,
+      global,
+      cl::NDRange(local_range_2d[0], local_range_2d[1]));
   clerror::throw_opencl_error(this->err);
 
   this->err = this->queue.finish();
@@ -460,15 +490,14 @@ void Run::execute_async(const std::vector<int> &global_range_2d)
 void Run::execute_async(const std::vector<int> &global_range_2d,
                         const std::vector<int> &local_range_2d)
 {
-  const int lx = local_range_2d[0];
-  const int ly = local_range_2d[1];
-  const int gsize_x = ((global_range_2d[0] + lx - 1) / lx) * lx;
-  const int gsize_y = ((global_range_2d[1] + ly - 1) / ly) * ly;
+  const cl::NDRange global = checked_global_range(global_range_2d,
+                                                  local_range_2d);
 
-  this->err = this->queue.enqueueNDRangeKernel(this->cl_kernel,
-                                               cl::NullRange,
-                                               cl::NDRange(gsize_x, gsize_y),
-                                               cl::NDRange(lx, ly));
+  this->err = this->queue.enqueueNDRangeKernel(
+      this->cl_kernel,
+      cl::NullRange,
+      global,
+      cl::NDRange(local_range_2d[0], local_range_2d[1]));
   clerror::throw_opencl_error(this->err);
 }
 

@@ -3,6 +3,9 @@
 #include "cl_wrapper/run.hpp"
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <stdexcept>
+
 using namespace clwrapper;
 
 TEST(RunTest, BufferBindingAndExecution)
@@ -229,4 +232,141 @@ TEST(RunTest, SharedQueueAsyncAcrossRuns)
   run3.read_buffer("q");
   for (int i = 0; i < 8; ++i)
     EXPECT_FLOAT_EQ(q[i], 3.0f);
+}
+
+namespace
+{
+const std::string img_scale_code =
+    "__kernel void img_scale(__read_only image2d_t src, __write_only "
+    "image2d_t dest) {\n"
+    "    int x = get_global_id(0);\n"
+    "    int y = get_global_id(1);\n"
+    "    if (x < get_image_width(src) && y < get_image_height(src)) {\n"
+    "        const sampler_t sampler = CLK_NORMALIZED_COORDS_FALSE | "
+    "CLK_ADDRESS_CLAMP | CLK_FILTER_NEAREST;\n"
+    "        write_imagef(dest, (int2)(x, y), 2.0f * read_imagef(src, "
+    "sampler, (int2)(x, y)));\n"
+    "    }\n"
+    "}\n";
+
+// scales an image through a Run of its own: transfers of more than 1 MB
+// go through the pinned buffer
+void check_large_scale(int width, int height, float value)
+{
+  std::vector<float> src(width * height, value);
+  std::vector<float> dst(width * height, 0.0f);
+
+  clwrapper::Run run("img_scale");
+  run.bind_imagef("src", src, width, height, Direction::IN);
+  run.bind_imagef("dst", dst, width, height, Direction::OUT);
+  run.execute({width, height});
+  run.read_imagef("dst");
+
+  for (int i = 0; i < width * height; ++i)
+    ASSERT_FLOAT_EQ(dst[i], 2.0f * value);
+}
+} // namespace
+
+TEST(RunTest, ExecuteWithLocalRange)
+{
+  KernelManager &km = KernelManager::get_instance();
+  km.clear_sources();
+  km.add_kernel(img_scale_code, true, true);
+
+  // not a multiple of the work-group size: the range is rounded up
+  const int          width = 10;
+  const int          height = 7;
+  std::vector<float> a(width * height, 3.0f);
+  std::vector<float> b(width * height, 0.0f);
+
+  clwrapper::Run run("img_scale");
+  run.bind_imagef("a", a, width, height, Direction::IN);
+  run.bind_imagef("b", b, width, height, Direction::OUT);
+
+  EXPECT_NO_THROW(run.execute({width, height}, {8, 8}));
+  run.read_imagef("b");
+  for (int i = 0; i < width * height; ++i)
+    EXPECT_FLOAT_EQ(b[i], 6.0f);
+
+  std::fill(b.begin(), b.end(), 0.0f);
+  run.write_imagef("b");
+  EXPECT_NO_THROW(run.execute_async({width, height}, {4, 2}));
+  run.finish();
+  run.read_imagef("b");
+  for (int i = 0; i < width * height; ++i)
+    EXPECT_FLOAT_EQ(b[i], 6.0f);
+}
+
+TEST(RunTest, ExecuteRejectsBadLocalRange)
+{
+  KernelManager &km = KernelManager::get_instance();
+  km.clear_sources();
+  km.add_kernel(img_scale_code, true, true);
+
+  std::vector<float> a(16, 1.0f);
+  std::vector<float> b(16, 0.0f);
+  clwrapper::Run     run("img_scale");
+  run.bind_imagef("a", a, 4, 4, Direction::IN);
+  run.bind_imagef("b", b, 4, 4, Direction::OUT);
+
+  EXPECT_THROW(run.execute({4, 4}, {0, 8}), std::invalid_argument);
+  EXPECT_THROW(run.execute({4, 4}, {8, -1}), std::invalid_argument);
+  EXPECT_THROW(run.execute({4, 4}, {8}), std::invalid_argument);
+  EXPECT_THROW(run.execute({4}, {8, 8}), std::invalid_argument);
+  EXPECT_THROW(run.execute_async({4, 4}, {0, 0}), std::invalid_argument);
+  EXPECT_THROW(run.execute_async({4, 4}, {}), std::invalid_argument);
+}
+
+TEST(RunTest, CopyImagef)
+{
+  KernelManager &km = KernelManager::get_instance();
+  km.clear_sources();
+  km.add_kernel(img_scale_code, true, true);
+
+  const int          width = 5;
+  const int          height = 4;
+  std::vector<float> a(width * height);
+  std::vector<float> b(width * height, 0.0f);
+  for (int i = 0; i < width * height; ++i)
+    a[i] = float(i);
+
+  clwrapper::Run run("img_scale");
+  run.bind_imagef("a", a, width, height, Direction::INOUT);
+  run.bind_imagef("b", b, width, height, Direction::INOUT);
+
+  // b = 2a, then a = b on the device, then b = 2a = 4 * initial a
+  run.execute({width, height});
+  run.copy_imagef("b", "a");
+  run.execute({width, height});
+  run.read_imagef("a");
+  run.read_imagef("b");
+
+  for (int i = 0; i < width * height; ++i)
+  {
+    EXPECT_FLOAT_EQ(a[i], 2.0f * i);
+    EXPECT_FLOAT_EQ(b[i], 4.0f * i);
+  }
+
+  // unknown ids are logged and ignored
+  EXPECT_NO_THROW(run.copy_imagef("a", "unknown"));
+}
+
+TEST(RunTest, PinnedTransfersAcrossProgramRebuild)
+{
+  KernelManager &km = KernelManager::get_instance();
+  km.clear_sources();
+  km.add_kernel(img_scale_code, true, true);
+
+  // 1024 x 512 floats = 2 MB per image
+  check_large_scale(1024, 512, 1.5f);
+
+  // a rebuild creates a new context, the pinned buffer must follow
+  km.build_program();
+  check_large_scale(1024, 512, 2.5f);
+
+  // larger than the buffer: it grows, in the current context
+  check_large_scale(2048, 1024, 3.5f);
+
+  // small transfers skip it
+  check_large_scale(16, 8, 4.5f);
 }
